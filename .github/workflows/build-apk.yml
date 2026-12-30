@@ -1,1 +1,1080 @@
+name: Build HeroX APK
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build .so and APK
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$SDK"
+          export PATH="$SDK/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" >/dev/null
+
+          ROOT="$PWD"
+          M="$ROOT/herox-apk/app/src/main"
+          O="$ROOT/herox-apk/build"
+          mkdir -p "$ROOT/herox-menu/src" "$M/java/gg/herox/injector" "$M/jniLibs/arm64-v8a"
+
+          # ---------- 1. mod menu source ----------
+          cat > "$ROOT/herox-menu/src/main.cpp" <<'CPP'
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <pthread.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <math.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <string>
+          #include <vector>
+          #include <unordered_map>
+          #include <algorithm>
+
+          #define TAG "HeroXMenu"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+          struct Il2CppClass; struct MethodInfo; struct FieldInfo; struct Il2CppObject;
+          struct Il2CppType; struct Il2CppString; struct Il2CppDomain; struct Il2CppAssembly; struct Il2CppImage;
+          struct Il2CppObject { void* klass; void* monitor; };
+
+          struct Vec2  { float x, y; };
+          struct Vec3  { float x, y, z; };
+          struct Color { float r, g, b, a; };
+          static Color C(float r, float g, float b, float a = 1.f) { Color c{r,g,b,a}; return c; }
+
+          struct Api {
+            Il2CppDomain*  (*domain_get)();
+            const Il2CppAssembly** (*domain_get_assemblies)(const Il2CppDomain*, size_t*);
+            void           (*free_mem)(void*);
+            Il2CppImage*   (*assembly_get_image)(const Il2CppAssembly*);
+            size_t         (*image_get_class_count)(const Il2CppImage*);
+            Il2CppClass*   (*image_get_class)(const Il2CppImage*, size_t);
+            const char*    (*image_get_name)(const Il2CppImage*);
+            const char*    (*class_get_name)(Il2CppClass*);
+            const char*    (*class_get_namespace)(Il2CppClass*);
+            Il2CppClass*   (*class_get_parent)(Il2CppClass*);
+            const MethodInfo* (*class_get_methods)(Il2CppClass*, void**);
+            const char*    (*method_get_name)(const MethodInfo*);
+            uint32_t       (*method_get_param_count)(const MethodInfo*);
+            const Il2CppType* (*method_get_param)(const MethodInfo*, uint32_t);
+            FieldInfo*     (*class_get_fields)(Il2CppClass*, void**);
+            FieldInfo*     (*class_get_field_from_name)(Il2CppClass*, const char*);
+            const char*    (*field_get_name)(FieldInfo*);
+            size_t         (*field_get_offset)(FieldInfo*);
+            Il2CppObject*  (*runtime_invoke)(const MethodInfo*, void*, void**, Il2CppObject**);
+            Il2CppString*  (*string_new)(const char*);
+            Il2CppObject*  (*object_new)(Il2CppClass*);
+            Il2CppObject*  (*type_get_object)(const Il2CppType*);
+            const Il2CppType* (*class_get_type)(Il2CppClass*);
+            Il2CppClass*   (*class_from_type)(const Il2CppType*);
+            void*          (*object_unbox)(Il2CppObject*);
+            void*          (*thread_attach)(Il2CppDomain*);
+          } api;
+
+          static bool load_api() {
+            void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
+            if (!h) { LOGE("dlopen libil2cpp: %s", dlerror()); return false; }
+            bool ok = true;
+          #define LF(field, sym) do{ api.field = (decltype(api.field))dlsym(h, sym); if(!api.field){ LOGE("missing %s", sym); ok = false; } }while(0)
+            LF(domain_get, "il2cpp_domain_get");
+            LF(domain_get_assemblies, "il2cpp_domain_get_assemblies");
+            api.free_mem = (decltype(api.free_mem))dlsym(h, "il2cpp_free");
+            LF(assembly_get_image, "il2cpp_assembly_get_image");
+            LF(image_get_class_count, "il2cpp_image_get_class_count");
+            LF(image_get_class, "il2cpp_image_get_class");
+            LF(image_get_name, "il2cpp_image_get_name");
+            LF(class_get_name, "il2cpp_class_get_name");
+            LF(class_get_namespace, "il2cpp_class_get_namespace");
+            LF(class_get_parent, "il2cpp_class_get_parent");
+            LF(class_get_methods, "il2cpp_class_get_methods");
+            LF(method_get_name, "il2cpp_method_get_name");
+            LF(method_get_param_count, "il2cpp_method_get_param_count");
+            LF(method_get_param, "il2cpp_method_get_param");
+            LF(class_get_fields, "il2cpp_class_get_fields");
+            LF(class_get_field_from_name, "il2cpp_class_get_field_from_name");
+            LF(field_get_name, "il2cpp_field_get_name");
+            LF(field_get_offset, "il2cpp_field_get_offset");
+            LF(runtime_invoke, "il2cpp_runtime_invoke");
+            LF(string_new, "il2cpp_string_new");
+            LF(object_new, "il2cpp_object_new");
+            LF(type_get_object, "il2cpp_type_get_object");
+            LF(class_get_type, "il2cpp_class_get_type");
+            LF(class_from_type, "il2cpp_class_from_type");
+            LF(object_unbox, "il2cpp_object_unbox");
+            LF(thread_attach, "il2cpp_thread_attach");
+          #undef LF
+            return ok;
+          }
+
+          static std::unordered_map<std::string, Il2CppClass*> gClasses;
+
+          static void build_index() {
+            size_t n = 0;
+            const Il2CppAssembly** asms = api.domain_get_assemblies(api.domain_get(), &n);
+            for (size_t i = 0; i < n; i++) {
+              Il2CppImage* img = api.assembly_get_image(asms[i]);
+              size_t cc = api.image_get_class_count(img);
+              for (size_t j = 0; j < cc; j++) {
+                Il2CppClass* k = api.image_get_class(img, j);
+                if (!k) continue;
+                const char* ns = api.class_get_namespace(k);
+                const char* nm = api.class_get_name(k);
+                std::string key = (ns && *ns) ? std::string(ns) + "." + nm : std::string(nm);
+                if (!gClasses.count(key)) gClasses[key] = k;
+              }
+            }
+            if (asms && api.free_mem) api.free_mem((void*)asms);
+          }
+
+          static Il2CppClass* FindClass(const char* full) {
+            auto it = gClasses.find(full);
+            return it == gClasses.end() ? nullptr : it->second;
+          }
+
+          static MethodInfo* M(Il2CppClass* k, const char* name, int argc = -1) {
+            for (Il2CppClass* c = k; c; c = api.class_get_parent(c)) {
+              void* it = nullptr; const MethodInfo* m;
+              while ((m = api.class_get_methods(c, &it))) {
+                if (strcmp(api.method_get_name(m), name)) continue;
+                if (argc >= 0 && (int)api.method_get_param_count(m) != argc) continue;
+                return (MethodInfo*)m;
+              }
+            }
+            return nullptr;
+          }
+
+          static Il2CppObject* call(MethodInfo* m, void* obj, void** args = nullptr) {
+            if (!m) return nullptr;
+            return api.runtime_invoke(m, obj, args, nullptr);
+          }
+          static Il2CppObject* Str(const char* s) { return (Il2CppObject*)api.string_new(s); }
+
+          static std::string gDir;
+          static uint32_t gHold  = 0x10000000u;
+          static uint32_t gClick = 0x00004000u;
+          static int  gHand = 0;
+          static bool gCalibrated = false;
+          static int  gCal = 0;
+
+          static std::string get_dir() {
+            char buf[256] = {0};
+            int fd = open("/proc/self/cmdline", O_RDONLY);
+            if (fd >= 0) { ssize_t r = read(fd, buf, sizeof(buf) - 1); (void)r; close(fd); }
+            std::string pkg = buf;
+            size_t c = pkg.find(':'); if (c != std::string::npos) pkg = pkg.substr(0, c);
+            std::string cands[2] = { "/sdcard/Android/data/" + pkg + "/files", "/data/data/" + pkg + "/files" };
+            for (auto& d : cands) {
+              mkdir(d.c_str(), 0770);
+              std::string t = d + "/.probe";
+              FILE* f = fopen(t.c_str(), "w");
+              if (f) { fclose(f); unlink(t.c_str()); return d; }
+            }
+            return "/data/local/tmp";
+          }
+
+          static void load_cfg() {
+            FILE* f = fopen((gDir + "/herox.cfg").c_str(), "r");
+            if (!f) return;
+            char line[256]; unsigned int v; int iv;
+            while (fgets(line, sizeof(line), f)) {
+              if (sscanf(line, "holdMask=%x", &v) == 1) gHold = v;
+              else if (sscanf(line, "clickMask=%x", &v) == 1) gClick = v;
+              else if (sscanf(line, "hand=%d", &iv) == 1) gHand = iv ? 1 : 0;
+              else if (sscanf(line, "calibrated=%d", &iv) == 1) gCalibrated = iv != 0;
+            }
+            fclose(f);
+          }
+
+          static void save_cfg() {
+            FILE* f = fopen((gDir + "/herox.cfg").c_str(), "w");
+            if (!f) return;
+            fprintf(f, "holdMask=%x\nclickMask=%x\nhand=%d\ncalibrated=%d\n",
+                    (unsigned)gHold, (unsigned)gClick, gHand, gCalibrated ? 1 : 0);
+            fclose(f);
+          }
+
+          struct Patch {
+            std::string cls, mth;
+            MethodInfo* m = nullptr;
+            int mode = 0;
+            bool on = false, applied = false, found = false;
+            uint32_t orig[2] = {0, 0}; int n = 0;
+          };
+          static std::vector<Patch> gPatches;
+
+          static bool patch_words(void* addr, const uint32_t* w, int n) {
+            uintptr_t pg = (uintptr_t)addr & ~4095ULL;
+            uintptr_t end = ((uintptr_t)addr + n * 4 + 4095ULL) & ~4095ULL;
+            if (mprotect((void*)pg, end - pg, PROT_READ | PROT_WRITE | PROT_EXEC)) return false;
+            memcpy(addr, w, n * 4);
+            __builtin___clear_cache((char*)addr, (char*)addr + n * 4);
+            mprotect((void*)pg, end - pg, PROT_READ | PROT_EXEC);
+            return true;
+          }
+
+          static void apply_patch(Patch& p, bool on) {
+            if (!p.found || p.applied == on) return;
+            void* addr = *(void**)p.m;
+            if (on) {
+              uint32_t code[2]; int n;
+              if (p.mode == 0) { code[0] = 0xD65F03C0u; n = 1; }
+              else { code[0] = (p.mode == 1 ? 0x52800020u : 0x52800000u); code[1] = 0xD65F03C0u; n = 2; }
+              memcpy(p.orig, addr, n * 4); p.n = n;
+              if (patch_words(addr, code, n)) p.applied = true; else LOGE("patch mprotect failed %p", addr);
+            } else {
+              if (patch_words(addr, p.orig, p.n)) p.applied = false;
+            }
+          }
+
+          static std::string shorten(const std::string& cls) {
+            size_t p = cls.rfind('.');
+            return p == std::string::npos ? cls : cls.substr(p + 1);
+          }
+
+          static void load_patches() {
+            gPatches.clear();
+            FILE* f = fopen((gDir + "/patches.cfg").c_str(), "r");
+            if (!f) { LOGI("no patches.cfg in %s", gDir.c_str()); return; }
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+              char* s = line; while (*s == ' ' || *s == '\t') s++;
+              if (!*s || *s == '#' || *s == '\n' || *s == '\r') continue;
+              char* e = s + strlen(s);
+              while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+              Patch pt; int mode = 0;
+              char* eq = strchr(s, '=');
+              if (eq) { *eq = 0; mode = atoi(eq + 1) != 0 ? 1 : 2; }
+              char* sep = strstr(s, "::"); if (!sep) continue; *sep = 0;
+              pt.cls = s; pt.mth = sep + 2; pt.mode = mode;
+              Il2CppClass* k = FindClass(pt.cls.c_str());
+              if (k) pt.m = M(k, pt.mth.c_str());
+              pt.found = pt.m != nullptr;
+              LOGI("patch %s::%s mode=%d -> %s", pt.cls.c_str(), pt.mth.c_str(), pt.mode, pt.found ? "ok" : "MISSING");
+              gPatches.push_back(pt);
+            }
+            fclose(f);
+          }
+
+          static bool is_pcrel(uint32_t w) {
+            return ((w & 0x7C000000u) == 0x14000000u)
+                || ((w & 0xFF000000u) == 0x54000000u)
+                || ((w & 0xFF000000u) == 0x58000000u)
+                || ((w & 0x9F000000u) == 0x10000000u)
+                || ((w & 0x7E000000u) == 0x34000000u)
+                || ((w & 0x3B000000u) == 0x18000000u);
+          }
+
+          static void* install_hook(void* target, void* repl) {
+            if (!target) return nullptr;
+            uint32_t* t = (uint32_t*)target;
+            for (int i = 0; i < 4; i++) if (is_pcrel(t[i])) { LOGE("hook: pcrel prologue %p @%d", target, i); return nullptr; }
+            uint32_t* tr = (uint32_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (tr == MAP_FAILED) return nullptr;
+            memcpy(tr, t, 16);
+            tr[4] = 0x58000050u; tr[5] = 0xD61F0200u;
+            uint64_t back = (uint64_t)target + 16; memcpy(&tr[6], &back, 8);
+            tr[8] = 0x58000050u; tr[9] = 0xD61F0200u;
+            uint64_t rr = (uint64_t)repl; memcpy(&tr[10], &rr, 8);
+            uint32_t p4[4]; p4[0] = 0x58000050u; p4[1] = 0xD61F0200u; memcpy(&p4[2], &rr, 8);
+            if (!patch_words(target, p4, 4)) { munmap(tr, 4096); return nullptr; }
+            return tr;
+          }
+
+          static Il2CppClass *kGO, *kComp, *kTr, *kRT, *kCanvas, *kImage, *kText, *kFont, *kQuat, *kRes, *kTime, *kOvr;
+          static MethodInfo *gAddComp = nullptr, *gGetComp = nullptr, *gOvrGet = nullptr;
+          static Il2CppObject* gFont = nullptr;
+
+          static bool is_type_param(const MethodInfo* m) {
+            const Il2CppType* pt = api.method_get_param(m, 0);
+            Il2CppClass* pc = pt ? api.class_from_type(pt) : nullptr;
+            return pc && !strcmp(api.class_get_name(pc), "Type");
+          }
+
+          static bool resolve_classes() {
+            kGO = FindClass("UnityEngine.GameObject"); kComp = FindClass("UnityEngine.Component");
+            kTr = FindClass("UnityEngine.Transform");  kRT = FindClass("UnityEngine.RectTransform");
+            kCanvas = FindClass("UnityEngine.Canvas"); kImage = FindClass("UnityEngine.UI.Image");
+            kText = FindClass("UnityEngine.UI.Text");  kFont = FindClass("UnityEngine.Font");
+            kQuat = FindClass("UnityEngine.Quaternion"); kRes = FindClass("UnityEngine.Resources");
+            kTime = FindClass("UnityEngine.Time");     kOvr  = FindClass("OVRInput");
+            if (!kGO || !kComp || !kTr || !kRT || !kCanvas || !kImage || !kText || !kFont || !kQuat || !kRes || !kTime) {
+              LOGE("resolve_classes failed"); return false;
+            }
+            void* it = nullptr; const MethodInfo* m;
+            while ((m = api.class_get_methods(kGO, &it))) {
+              const char* nm = api.method_get_name(m);
+              if (api.method_get_param_count(m) == 1 && is_type_param(m)) {
+                if (!strcmp(nm, "AddComponent")) gAddComp = (MethodInfo*)m;
+                else if (!strcmp(nm, "GetComponent")) gGetComp = (MethodInfo*)m;
+              }
+            }
+            if (kOvr) {
+              void* it2 = nullptr;
+              while ((m = api.class_get_methods(kOvr, &it2)))
+                if (!strcmp(api.method_get_name(m), "Get") && api.method_get_param_count(m) == 2) { gOvrGet = (MethodInfo*)m; break; }
+            }
+            LOGI("OVRInput: %s", gOvrGet ? "yes" : "no (dwell-click fallback)");
+            return gAddComp && gGetComp;
+          }
+
+          static Il2CppObject* GO(const char* name) {
+            Il2CppObject* g = api.object_new(kGO);
+            Il2CppObject* s = Str(name); void* a[1] = { &s };
+            call(M(kGO, ".ctor", 1), g, a);
+            return g;
+          }
+          static Il2CppObject* AddC(Il2CppObject* go, Il2CppClass* k) {
+            Il2CppObject* ty = api.type_get_object(api.class_get_type(k)); void* a[1] = { &ty };
+            return call(gAddComp, go, a);
+          }
+          static Il2CppObject* GetC(Il2CppObject* go, Il2CppClass* k) {
+            Il2CppObject* ty = api.type_get_object(api.class_get_type(k)); void* a[1] = { &ty };
+            return call(gGetComp, go, a);
+          }
+          static void SetV2(Il2CppClass* k, Il2CppObject* o, const char* s, float x, float y) {
+            Vec2 v{x, y}; void* a[1] = { &v }; MethodInfo* m = M(k, s, 1); if (m) call(m, o, a);
+          }
+          static void SetV3(Il2CppClass* k, Il2CppObject* o, const char* s, float x, float y, float z) {
+            Vec3 v{x, y, z}; void* a[1] = { &v }; MethodInfo* m = M(k, s, 1); if (m) call(m, o, a);
+          }
+          static void SetColor(Il2CppClass* k, Il2CppObject* o, Color c) {
+            void* a[1] = { &c }; MethodInfo* m = M(k, "set_color", 1); if (m) call(m, o, a);
+          }
+          static void SetInt(Il2CppClass* k, Il2CppObject* o, const char* s, int v) {
+            void* a[1] = { &v }; MethodInfo* m = M(k, s, 1); if (m) call(m, o, a);
+          }
+          static void SetBool(Il2CppClass* k, Il2CppObject* o, const char* s, bool v) {
+            void* a[1] = { &v }; MethodInfo* m = M(k, s, 1); if (m) call(m, o, a);
+          }
+          static void SetStr(Il2CppObject* txt, const std::string& s) {
+            Il2CppObject* p = Str(s.c_str()); void* a[1] = { &p }; call(M(kText, "set_text", 1), txt, a);
+          }
+          static void SetEuler(Il2CppObject* tr, float x, float y, float z) {
+            Vec3 v{x, y, z}; void* a[1] = { &v };
+            Il2CppObject* q = call(M(kQuat, "Euler", 1), nullptr, a);
+            if (!q) return;
+            void* b[1] = { api.object_unbox(q) }; call(M(kTr, "set_localRotation", 1), tr, b);
+          }
+          static Vec3 TrPos(Il2CppObject* t) { Il2CppObject* r = call(M(kTr, "get_position", 0), t); return r ? *(Vec3*)api.object_unbox(r) : Vec3{0,0,0}; }
+          static Vec3 TrFwd(Il2CppObject* t) { Il2CppObject* r = call(M(kTr, "get_forward", 0), t);  return r ? *(Vec3*)api.object_unbox(r) : Vec3{0,0,1}; }
+          static Vec3 TrInv(Il2CppObject* t, Vec3 p) { void* a[1] = { &p }; Il2CppObject* r = call(M(kTr, "InverseTransformPoint", 1), t, a); return r ? *(Vec3*)api.object_unbox(r) : Vec3{0,0,0}; }
+
+          static Il2CppObject* make_font() {
+            MethodInfo* m = M(kRes, "GetBuiltinResource", 2);
+            Il2CppObject* ftype = api.type_get_object(api.class_get_type(kFont));
+            if (m) {
+              const char* names[2] = { "LegacyRuntime.ttf", "Arial.ttf" };
+              for (int i = 0; i < 2; i++) {
+                Il2CppObject* sn = Str(names[i]); void* a[2] = { &ftype, &sn };
+                Il2CppObject* f = call(m, nullptr, a); if (f) return f;
+              }
+            }
+            MethodInfo* dyn = M(kFont, "CreateDynamicFontFromOSFont", 2);
+            if (dyn) {
+              Il2CppObject* sn = Str("sans-serif"); int sz = 24; void* a[2] = { &sn, &sz };
+              return call(dyn, nullptr, a);
+            }
+            return nullptr;
+          }
+
+          static void setup_text(Il2CppObject* tv, const char* s, int size, Color c, int align) {
+            Il2CppObject* f = gFont; void* a[1] = { &f }; call(M(kText, "set_font", 1), tv, a);
+            SetInt(kText, tv, "set_fontSize", size);
+            SetColor(kText, tv, c);
+            SetInt(kText, tv, "set_alignment", align);
+            SetInt(kText, tv, "set_horizontalOverflow", 1);
+            SetInt(kText, tv, "set_verticalOverflow", 1);
+            SetBool(kText, tv, "set_supportRichText", false);
+            SetStr(tv, s);
+          }
+
+          enum { T_TOGGLE, T_SLIDER, T_BUTTON };
+          enum { K_TIME, K_SLOW, K_FREEZE, K_PATCH, K_DUMP, K_REBIND, K_SWAP };
+
+          struct Row {
+            int type = 0, kind = 0, aux = 0;
+            std::string label, lastText;
+            float* fv = nullptr; float lo = 0, hi = 1;
+            float yc = 0;
+            Il2CppObject *bg = nullptr, *txt = nullptr, *fill = nullptr, *fillRT = nullptr;
+            int state = -1;
+          };
+
+          static const float PW = 560.f, RH = 46.f, RG = 6.f, TH = 56.f, PAD = 10.f;
+          static std::vector<Row> gRows;
+          static float gPanelH = 0;
+          static Il2CppObject *gRootGO = nullptr, *gRootRT = nullptr, *gRootTR = nullptr, *gTitleTxt = nullptr;
+          static Il2CppObject *gCursorGO = nullptr, *gCursorRT = nullptr, *gCursorImg = nullptr;
+          static Il2CppObject *gAnchor[2] = { nullptr, nullptr };
+          static std::string gTitleLast;
+          static float gTime = 1.0f; static bool gSlow = false, gFreeze = false, gTimeDirty = false;
+
+          static bool gVisible = false, gPrevClick = false, gCursorVis = false, gDwellFired = false;
+          static uint32_t gPrevL = 0, gPrevR = 0;
+          static int gHover = -1, gDragRow = -1, gDwellRow = -1;
+          static float gDwellT = 0;
+
+          static bool row_on(Row& r) {
+            if (r.kind == K_SLOW) return gSlow;
+            if (r.kind == K_FREEZE) return gFreeze;
+            if (r.kind == K_PATCH) return gPatches[r.aux].on;
+            return false;
+          }
+          static void toggle_row(Row& r) {
+            if (r.kind == K_SLOW) { gSlow = !gSlow; gTimeDirty = true; }
+            else if (r.kind == K_FREEZE) { gFreeze = !gFreeze; gTimeDirty = true; }
+            else if (r.kind == K_PATCH) { Patch& p = gPatches[r.aux]; p.on = !p.on; apply_patch(p, p.on); }
+          }
+          static void do_dump();
+          static void press_row(Row& r) {
+            if (r.kind == K_DUMP) do_dump();
+            else if (r.kind == K_REBIND) { gCal = 1; gCalibrated = false; save_cfg(); }
+            else if (r.kind == K_SWAP) {
+              gHand = 1 - gHand;
+              Il2CppObject* a = gAnchor[gHand] ? gAnchor[gHand] : gAnchor[0];
+              if (a) { void* pa[1] = { &a }; call(M(kTr, "set_parent", 1), gRootTR, pa);
+                SetV3(kTr, gRootTR, "set_localPosition", 0.03f, 0.13f, 0.30f);
+                SetEuler(gRootTR, -28.f, 180.f, 0.f);
+                SetV3(kTr, gRootTR, "set_localScale", 0.00115f, 0.00115f, 0.00115f);
+              }
+              save_cfg();
+            }
+          }
+
+          static void do_dump() {
+            std::string p = gDir + "/dump.txt";
+            FILE* f = fopen(p.c_str(), "w");
+            if (!f) { LOGE("dump open failed"); return; }
+            static const char* skip[] = { "mscorlib", "System", "Mono.", "netstandard", "UnityEngine", "Unity.",
+                                          "OVR", "Meta", "Photon", "TMPro", "DOTween", nullptr };
+            size_t n = 0;
+            const Il2CppAssembly** asms = api.domain_get_assemblies(api.domain_get(), &n);
+            for (size_t i = 0; i < n; i++) {
+              Il2CppImage* img = api.assembly_get_image(asms[i]);
+              const char* in = api.image_get_name(img);
+              bool sk = false;
+              for (int s = 0; skip[s]; s++) if (!strncmp(in, skip[s], strlen(skip[s]))) sk = true;
+              if (sk) continue;
+              fprintf(f, "=== %s\n", in);
+              size_t cc = api.image_get_class_count(img);
+              for (size_t j = 0; j < cc; j++) {
+                Il2CppClass* k = api.image_get_class(img, j); if (!k) continue;
+                const char* ns = api.class_get_namespace(k); const char* nm = api.class_get_name(k);
+                fprintf(f, "%s%s%s\n", (ns && *ns) ? ns : "", (ns && *ns) ? "." : "", nm);
+                void* it = nullptr; const MethodInfo* m;
+                while ((m = api.class_get_methods(k, &it)))
+                  fprintf(f, "    m %s/%u\n", api.method_get_name(m), api.method_get_param_count(m));
+                void* fit = nullptr; FieldInfo* fld;
+                while ((fld = api.class_get_fields(k, &fit)))
+                  fprintf(f, "    f %s @%zu\n", api.field_get_name(fld), api.field_get_offset(fld));
+              }
+            }
+            if (asms && api.free_mem) api.free_mem((void*)asms);
+            fclose(f);
+            LOGI("dump written to %s", p.c_str());
+          }
+
+          static void build_rows() {
+            gRows.clear();
+            { Row r; r.type = T_SLIDER; r.kind = K_TIME;   r.label = "Time Scale"; r.fv = &gTime; r.lo = 0.05f; r.hi = 2.0f; gRows.push_back(r); }
+            { Row r; r.type = T_TOGGLE; r.kind = K_SLOW;   r.label = "Slow-mo 0.25x"; gRows.push_back(r); }
+            { Row r; r.type = T_TOGGLE; r.kind = K_FREEZE; r.label = "Freeze time";   gRows.push_back(r); }
+            for (size_t i = 0; i < gPatches.size(); i++) {
+              Row r; r.type = T_TOGGLE; r.kind = K_PATCH; r.aux = (int)i;
+              r.label = shorten(gPatches[i].cls) + "." + gPatches[i].mth;
+              if (!gPatches[i].found) r.label += "  (not found)";
+              gRows.push_back(r);
+            }
+            { Row r; r.type = T_BUTTON; r.kind = K_DUMP;   r.label = "DUMP il2cpp names -> dump.txt"; gRows.push_back(r); }
+            { Row r; r.type = T_BUTTON; r.kind = K_REBIND; r.label = "REBIND grip + trigger";        gRows.push_back(r); }
+            { Row r; r.type = T_BUTTON; r.kind = K_SWAP;   r.label = "SWAP hand (L / R)";             gRows.push_back(r); }
+          }
+
+          static Il2CppObject* find_go_tr(const char* name) {
+            MethodInfo* m = M(kGO, "Find", 1); if (!m) return nullptr;
+            Il2CppObject* s = Str(name); void* a[1] = { &s };
+            Il2CppObject* g = call(m, nullptr, a); if (!g) return nullptr;
+            return call(M(kComp, "get_transform", 0), g);
+          }
+
+          static void init_anchors() {
+            const char* ln[] = { "LeftHandAnchor", "LeftControllerAnchor", "LeftHand", nullptr };
+            const char* rn[] = { "RightHandAnchor", "RightControllerAnchor", "RightHand", nullptr };
+            for (int i = 0; ln[i] && !gAnchor[0]; i++) gAnchor[0] = find_go_tr(ln[i]);
+            for (int i = 0; rn[i] && !gAnchor[1]; i++) gAnchor[1] = find_go_tr(rn[i]);
+            if (!gAnchor[0] || !gAnchor[1]) {
+              Il2CppClass* kCam = FindClass("UnityEngine.Camera");
+              MethodInfo* gm = kCam ? M(kCam, "get_main", 0) : nullptr;
+              Il2CppObject* cam = gm ? call(gm, nullptr) : nullptr;
+              Il2CppObject* ct = cam ? call(M(kComp, "get_transform", 0), cam) : nullptr;
+              if (ct) { if (!gAnchor[0]) gAnchor[0] = ct; if (!gAnchor[1]) gAnchor[1] = ct; }
+            }
+            LOGI("anchors L=%p R=%p", (void*)gAnchor[0], (void*)gAnchor[1]);
+          }
+
+          static void place_root() {
+            Il2CppObject* a = gAnchor[gHand] ? gAnchor[gHand] : gAnchor[0];
+            if (!a) return;
+            void* pa[1] = { &a };
+            call(M(kTr, "set_parent", 1), gRootTR, pa);
+            SetV3(kTr, gRootTR, "set_localPosition", 0.03f, 0.13f, 0.30f);
+            SetEuler(gRootTR, -28.f, 180.f, 0.f);
+            SetV3(kTr, gRootTR, "set_localScale", 0.00115f, 0.00115f, 0.00115f);
+          }
+
+          static bool BuildUI() {
+            if (!resolve_classes()) return false;
+            build_rows();
+            int nr = (int)gRows.size();
+            gPanelH = TH + PAD + nr * (RH + RG) + PAD;
+            gFont = make_font();
+            if (!gFont) { LOGE("font null"); return false; }
+
+            gRootGO = GO("HeroXMenu");
+            Il2CppObject* cv = AddC(gRootGO, kCanvas);
+            if (!cv) { LOGE("canvas add failed"); return false; }
+            SetInt(kCanvas, cv, "set_renderMode", 2);
+            SetInt(kCanvas, cv, "set_sortingOrder", 31999);
+            gRootRT = GetC(gRootGO, kRT); gRootTR = GetC(gRootGO, kTr);
+            SetV2(kRT, gRootRT, "set_sizeDelta", PW, gPanelH);
+            Il2CppObject* bg = AddC(gRootGO, kImage);
+            SetColor(kImage, bg, C(0.055f, 0.06f, 0.085f, 0.94f));
+
+            init_anchors();
+            place_root();
+
+            {
+              Il2CppObject* tgo = GO("title");
+              Il2CppObject* tv = AddC(tgo, kText);
+              Il2CppObject* tr = GetC(tgo, kRT);
+              void* pa[1] = { &gRootTR }; call(M(kTr, "set_parent", 1), GetC(tgo, kTr), pa);
+              SetV2(kRT, tr, "set_sizeDelta", PW - 20, TH - 8);
+              SetV2(kRT, tr, "set_anchoredPosition", 0, gPanelH * 0.5f - TH * 0.5f);
+              setup_text(tv, "HEROX", 26, C(1.f, 0.45f, 0.1f, 1.f), 4);
+              gTitleTxt = tv;
+            }
+
+            float y = gPanelH * 0.5f - TH - RH * 0.5f;
+            for (int i = 0; i < nr; i++) {
+              Row& r = gRows[i]; r.yc = y;
+              Il2CppObject* rowGO = GO("row");
+              r.bg = AddC(rowGO, kImage);
+              Il2CppObject* rt = GetC(rowGO, kRT);
+              Il2CppObject* rowTR = GetC(rowGO, kTr);
+              void* pa[1] = { &gRootTR }; call(M(kTr, "set_parent", 1), rowTR, pa);
+              SetV2(kRT, rt, "set_sizeDelta", PW - 2 * PAD, RH);
+              SetV2(kRT, rt, "set_anchoredPosition", 0, y);
+
+              if (r.type == T_SLIDER) {
+                Il2CppObject* fgo = GO("fill");
+                r.fill = AddC(fgo, kImage);
+                r.fillRT = GetC(fgo, kRT);
+                void* pb[1] = { &rowTR }; call(M(kTr, "set_parent", 1), GetC(fgo, kTr), pb);
+                SetV2(kRT, r.fillRT, "set_sizeDelta", 20, RH - 12);
+                SetV2(kRT, r.fillRT, "set_anchoredPosition", 0, 0);
+                SetColor(kImage, r.fill, C(1.f, 0.45f, 0.1f, 0.9f));
+              }
+
+              Il2CppObject* tgo = GO("text");
+              r.txt = AddC(tgo, kText);
+              Il2CppObject* tr = GetC(tgo, kRT);
+              void* pt[1] = { &rowTR }; call(M(kTr, "set_parent", 1), GetC(tgo, kTr), pt);
+              SetV2(kRT, tr, "set_sizeDelta", PW - 2 * PAD - 16, RH);
+              SetV2(kRT, tr, "set_anchoredPosition", 4, 0);
+              setup_text(r.txt, "", 24, C(0.96f, 0.97f, 1.f, 1.f), 3);
+              y -= (RH + RG);
+            }
+
+            {
+              gCursorGO = GO("cursor");
+              gCursorImg = AddC(gCursorGO, kImage);
+              gCursorRT = GetC(gCursorGO, kRT);
+              void* pa[1] = { &gRootRT }; call(M(kTr, "set_parent", 1), GetC(gCursorGO, kTr), pa);
+              SetV2(kRT, gCursorRT, "set_sizeDelta", 20, 20);
+              SetColor(kImage, gCursorImg, C(1, 1, 1, 0.8f));
+              call(M(kTr, "set_as_last_sibling", 0), GetC(gCursorGO, kTr));
+            }
+            LOGI("UI built rows=%d", nr);
+            return true;
+          }
+
+          static bool OvrGet(uint32_t mask, int ctrl) {
+            if (!gOvrGet) return false;
+            int m = (int)mask; void* a[2] = { &m, &ctrl };
+            Il2CppObject* r = call(gOvrGet, nullptr, a);
+            return r && *(uint8_t*)api.object_unbox(r);
+          }
+          static uint32_t OvrBits(int ctrl) {
+            uint32_t b = 0;
+            for (int i = 0; i < 32; i++) if (OvrGet(1u << i, ctrl)) b |= (1u << i);
+            return b;
+          }
+
+          static void slider_from_x(Row& r, float lx) {
+            float half = PW * 0.5f - PAD - 8;
+            float u = (lx + half) / (2 * half);
+            if (u < 0) u = 0; if (u > 1) u = 1;
+            *r.fv = r.lo + u * (r.hi - r.lo);
+            gTimeDirty = true;
+          }
+
+          static void TickMenu() {
+            bool haveOvr = gOvrGet != nullptr;
+            uint32_t bl = 0, br = 0;
+            if (haveOvr) {
+              bl = OvrBits(1); br = OvrBits(2);
+              uint32_t nb = (bl | br) & ~(gPrevL | gPrevR);
+              if (gCal == 1 && nb) { gHold = nb & (~nb + 1u); gCal = 2; save_cfg(); }
+              else if (gCal == 2 && nb) { gClick = nb & (~nb + 1u); gCal = 0; gCalibrated = true; save_cfg(); }
+              gPrevL = bl; gPrevR = br;
+            }
+            bool held = haveOvr ? (((gHand == 0 ? bl : br) & gHold) != 0) : true;
+            bool ch   = haveOvr ? (((gHand == 0 ? br : bl) & gClick) != 0) : false;
+            bool ce   = ch && !gPrevClick; gPrevClick = ch;
+            bool show = held || gCal != 0 || !gCalibrated;
+            if (show != gVisible) { gVisible = show; void* a[1] = { &show }; call(M(kGO, "SetActive", 1), gRootGO, a); }
+            if (!show) return;
+
+            Il2CppObject* pa = gAnchor[1 - gHand] ? gAnchor[1 - gHand] : gAnchor[0];
+            Vec3 o = TrPos(pa), d = TrFwd(pa), pp = TrPos(gRootTR), pn = TrFwd(gRootTR);
+            float lx = 0, ly = 0; bool onPlane = false;
+            float den = pn.x * d.x + pn.y * d.y + pn.z * d.z;
+            if (fabsf(den) > 1e-5f) {
+              float t = ((pp.x - o.x) * pn.x + (pp.y - o.y) * pn.y + (pp.z - o.z) * pn.z) / den;
+              if (t > 0.02f) {
+                Vec3 hp{ o.x + d.x * t, o.y + d.y * t, o.z + d.z * t };
+                Vec3 l = TrInv(gRootTR, hp); lx = l.x; ly = l.y; onPlane = true;
+              }
+            }
+            int hover = -1;
+            if (onPlane)
+              for (size_t i = 0; i < gRows.size(); i++)
+                if (fabsf(lx) <= PW * 0.5f - 4 && fabsf(ly - gRows[i].yc) <= RH * 0.5f) { hover = (int)i; break; }
+
+            if (gCursorGO) {
+              if (onPlane != gCursorVis) { gCursorVis = onPlane; void* a[1] = { &onPlane }; call(M(kGO, "SetActive", 1), gCursorGO, a); }
+              if (onPlane) {
+                SetV2(kRT, gCursorRT, "set_anchoredPosition", lx, ly);
+                SetColor(kImage, gCursorImg, hover >= 0 ? C(1.f, 0.6f, 0.15f, 1.f) : C(1, 1, 1, 0.75f));
+              }
+            }
+
+            bool clickEdge = ce;
+            if (!haveOvr) {
+              if (hover >= 0 && hover == gDwellRow) {
+                gDwellT += 0.0139f;
+                if (gDwellT > 1.0f && !gDwellFired) { gDwellFired = true; clickEdge = true; }
+              } else { gDwellRow = hover; gDwellT = 0; gDwellFired = false; }
+            }
+
+            if (clickEdge && hover >= 0) {
+              Row& r = gRows[hover];
+              if (r.type == T_TOGGLE) toggle_row(r);
+              else if (r.type == T_BUTTON) press_row(r);
+              else if (r.type == T_SLIDER) { gDragRow = hover; slider_from_x(r, lx); }
+            }
+            if (haveOvr && !ch) gDragRow = -1;
+            else if (gDragRow >= 0 && onPlane && gDragRow < (int)gRows.size() && gRows[gDragRow].type == T_SLIDER)
+              slider_from_x(gRows[gDragRow], lx);
+
+            if (gTimeDirty) {
+              MethodInfo* m = M(kTime, "set_timeScale", 1);
+              if (m) { float t = gFreeze ? 0.f : (gSlow ? 0.25f : gTime); void* a[1] = { &t }; call(m, nullptr, a); }
+              gTimeDirty = false;
+            }
+
+            for (size_t i = 0; i < gRows.size(); i++) {
+              Row& r = gRows[i];
+              bool on = row_on(r), hv = ((int)i == hover);
+              int st = (on ? 1 : 0) | (hv ? 2 : 0);
+              if (st != r.state) {
+                r.state = st;
+                Color bgc = on ? C(0.98f, 0.44f, 0.09f, 0.96f) : C(0.13f, 0.145f, 0.185f, 0.96f);
+                if (hv) { bgc.r = std::min(1.f, bgc.r * 1.35f + 0.05f); bgc.g = std::min(1.f, bgc.g * 1.35f + 0.05f); bgc.b = std::min(1.f, bgc.b * 1.4f + 0.08f); }
+                SetColor(kImage, r.bg, bgc);
+                SetColor(kText, r.txt, on ? C(0.05f, 0.05f, 0.06f, 1.f) : C(0.96f, 0.97f, 1.f, 1.f));
+              }
+              std::string want; char buf[64];
+              if (r.type == T_TOGGLE) want = std::string(on ? "[X] " : "[ ] ") + r.label;
+              else if (r.type == T_BUTTON) want = "[ " + r.label + " ]";
+              else {
+                snprintf(buf, sizeof(buf), "%s  %.2f", r.label.c_str(), *r.fv); want = buf;
+                if (r.fillRT) {
+                  float half = PW * 0.5f - PAD - 8;
+                  float wd = (*r.fv - r.lo) / (r.hi - r.lo) * 2 * half; if (wd < 4) wd = 4;
+                  SetV2(kRT, r.fillRT, "set_sizeDelta", wd, RH - 12);
+                  SetV2(kRT, r.fillRT, "set_anchoredPosition", -half + wd * 0.5f, 0);
+                }
+              }
+              if (want != r.lastText) { r.lastText = want; SetStr(r.txt, want); }
+            }
+
+            std::string tl;
+            if (gCal == 1) tl = "HEROX // SETUP: PRESS GRIP (anchor hand)";
+            else if (gCal == 2) tl = "HEROX // SETUP: PRESS TRIGGER (other hand)";
+            else if (!gCalibrated) tl = "HEROX // uncalibrated";
+            else tl = std::string("HEROX // ") + (gHand == 0 ? "HAND L" : "HAND R") + " // HOLD GRIP";
+            if (tl != gTitleLast) { gTitleLast = tl; SetStr(gTitleTxt, tl); }
+          }
+
+          static void* gTickTramp = nullptr;
+          static float hkDelta(void* a) {
+            void* tr = gTickTramp; if (!tr) return 0.f;
+            TickMenu();
+            return ((float(*)(void*))tr)(a);
+          }
+          static void hkCanvas(void* a) {
+            void* tr = gTickTramp; if (!tr) return;
+            TickMenu();
+            ((void(*)(void*))tr)(a);
+          }
+
+          static bool gUiReady = false, gUiFail = false;
+          static void Frame() {
+            if (!gUiReady) { if (gUiFail) return; if (!BuildUI()) { gUiFail = true; LOGE("BuildUI failed"); return; } gUiReady = true; }
+            TickMenu();
+          }
+
+          static void* worker(void*) {
+            void* h = nullptr;
+            for (int i = 0; i < 900 && !h; i++) { h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD); if (!h) usleep(100000); }
+            if (!h) { LOGE("libil2cpp.so never loaded (not a Unity il2cpp game?)"); return nullptr; }
+            dlclose(h);
+            if (!load_api()) return nullptr;
+            api.thread_attach(api.domain_get());
+            build_index();
+            LOGI("indexed classes: %zu", gClasses.size());
+            gDir = get_dir();
+            LOGI("dir=%s", gDir.c_str());
+            load_cfg();
+            if (!gCalibrated && !gCal) gCal = 1;
+            load_patches();
+
+            Il2CppClass* kt = FindClass("UnityEngine.Time");
+            MethodInfo* dm = kt ? M(kt, "get_deltaTime", 0) : nullptr;
+            void* tramp = nullptr;
+            if (dm) tramp = install_hook(*(void**)dm, (void*)hkDelta);
+            if (tramp) { gTickTramp = tramp; LOGI("hooked Time.get_deltaTime"); }
+            else {
+              Il2CppClass* kc = FindClass("UnityEngine.Canvas");
+              MethodInfo* cm = kc ? M(kc, "SendWillRenderCanvases", 0) : nullptr;
+              tramp = cm ? install_hook(*(void**)cm, (void*)hkCanvas) : nullptr;
+              if (tramp) { gTickTramp = tramp; LOGI("hooked Canvas.SendWillRenderCanvases"); }
+              else LOGE("no tick hook installed");
+            }
+            return nullptr;
+          }
+
+          __attribute__((constructor)) static void on_load() {
+            LOGI("herox menu loaded");
+            pthread_t th; pthread_create(&th, nullptr, worker, nullptr); pthread_detach(th);
+          }
+          CPP
+
+          # ---------- 2. compile the .so ----------
+          NDK="$SDK/ndk/26.1.10909125"
+          CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          "$CXX" -shared -fPIC -O2 -std=c++17 -Wno-unused-parameter -Wno-unused-function \
+            "$ROOT/herox-menu/src/main.cpp" -llog \
+            -o "$M/jniLibs/arm64-v8a/libheroxmenu.so"
+          ls -l "$M/jniLibs/arm64-v8a/libheroxmenu.so"
+
+          # ---------- 3. launcher app sources ----------
+          cat > "$M/AndroidManifest.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="HeroX Injector"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:extractNativeLibs="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity"
+                            android:exported="true"
+                            android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          XML
+
+          cat > "$M/java/gg/herox/injector/MainActivity.java" <<'JAVA'
+          package gg.herox.injector;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputType;
+          import android.util.Base64;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.*;
+
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private Spinner spin;
+              private EditText pkg, patches;
+              private TextView logView;
+              private final StringBuilder logBuf = new StringBuilder();
+              private final List<String> pkgs = new ArrayList<>();
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  int p = dp(12);
+                  root.setPadding(p, p, p, p);
+                  root.setBackgroundColor(0xFF101218);
+
+                  TextView t = new TextView(this);
+                  t.setText("HEROX INJECTOR");
+                  t.setTextColor(0xFFFF731A);
+                  t.setTextSize(22);
+                  t.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                  root.addView(t);
+
+                  spin = new Spinner(this);
+                  root.addView(spin, vp());
+                  spin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      public void onItemSelected(AdapterView<?> a, View v, int i, long id) {
+                          if (i >= 0 && i < pkgs.size()) pkg.setText(pkgs.get(i));
+                      }
+                      public void onNothingSelected(AdapterView<?> a) {}
+                  });
+
+                  pkg = new EditText(this);
+                  pkg.setHint("game package (com.…hero…)");
+                  pkg.setInputType(InputType.TYPE_CLASS_TEXT);
+                  pkg.setTextColor(Color.WHITE);
+                  pkg.setHintTextColor(0xFF777777);
+                  root.addView(pkg, vp());
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.addView(btn("SCAN", v -> scan()), lp(1));
+                  row.addView(btn("INJECT", v -> inject()), lp(1));
+                  row.addView(btn("UN-INJECT", v -> uninject()), lp(1));
+                  root.addView(row);
+
+                  TextView pl = new TextView(this);
+                  pl.setText("patches.cfg (Class::Method   |   =1 ret true   |   =0 ret false)");
+                  pl.setTextColor(0xFF9AA0B0);
+                  pl.setTextSize(12);
+                  root.addView(pl);
+
+                  patches = new EditText(this);
+                  patches.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                          | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  patches.setTypeface(Typeface.MONOSPACE);
+                  patches.setTextSize(13);
+                  patches.setTextColor(0xFFFFFFFF);
+                  patches.setHint("# Player::TakeDamage\n# Inventory::ConsumeAmmo\n# Player::get_IsInvulnerable=1");
+                  patches.setHintTextColor(0xFF666666);
+                  patches.setMinLines(3);
+                  root.addView(patches, lp(1));
+
+                  LinearLayout row2 = new LinearLayout(this);
+                  row2.setOrientation(LinearLayout.HORIZONTAL);
+                  row2.addView(btn("SAVE patches.cfg", v -> savePatches()), lp(1));
+                  row2.addView(btn("PULL dump.txt", v -> pullDump()), lp(1));
+                  root.addView(row2);
+
+                  ScrollView sv = new ScrollView(this);
+                  logView = new TextView(this);
+                  logView.setTypeface(Typeface.MONOSPACE);
+                  logView.setTextSize(11);
+                  logView.setTextColor(0xFF9BE29B);
+                  logView.setText("ready\n");
+                  sv.addView(logView);
+                  root.addView(sv, lp(1.4f));
+
+                  setContentView(root);
+                  scan();
+              }
+
+              private String P() { return pkg.getText().toString().trim(); }
+              private String libPath() { return getApplicationInfo().nativeLibraryDir + "/libheroxmenu.so"; }
+
+              private void scan() {
+                  su("pm list packages -3", out -> {
+                      pkgs.clear();
+                      for (String l : out.split("\n")) {
+                          l = l.trim();
+                          if (l.startsWith("package:")) pkgs.add(l.substring(8));
+                      }
+                      ArrayAdapter<String> ad = new ArrayAdapter<>(this,
+                              android.R.layout.simple_spinner_dropdown_item, pkgs);
+                      spin.setAdapter(ad);
+                      if (!pkgs.isEmpty()) pkg.setText(pkgs.get(0));
+                      log("found " + pkgs.size() + " packages");
+                  });
+              }
+
+              private void inject() {
+                  final String p = P(), lib = libPath();
+                  if (p.isEmpty()) { log("enter a package"); return; }
+                  su("set -x\n"
+                          + "LIB=\"" + lib + "\"\n"
+                          + "PKG=\"" + p + "\"\n"
+                          + "cp \"$LIB\" /data/local/tmp/libheroxmenu.so || exit 1\n"
+                          + "chmod 755 /data/local/tmp/libheroxmenu.so\n"
+                          + "am force-stop \"$PKG\"\n"
+                          + "setprop wrap.$PKG \"LD_PRELOAD=/data/local/tmp/libheroxmenu.so\"\n"
+                          + "getprop wrap.$PKG\n"
+                          + "sleep 0.4\n"
+                          + "ACT=$(cmd package resolve-activity --brief \"$PKG\" | tail -1)\n"
+                          + "log -t herox \"launch $ACT\"\n"
+                          + "am start -n \"$ACT\" || monkey -p \"$PKG\" -c android.intent.category.LAUNCHER 1\n",
+                          out -> log("injected " + p + " — hold grip in game"));
+              }
+
+              private void uninject() {
+                  final String p = P();
+                  if (p.isEmpty()) return;
+                  su("setprop wrap.\"" + p + "\" \"\"\nam force-stop \"" + p + "\"\nsetprop wrap." + p + " || echo cleared", null);
+              }
+
+              private void savePatches() {
+                  final String p = P();
+                  if (p.isEmpty()) return;
+                  String b64 = Base64.encodeToString(
+                          patches.getText().toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                  su("PKG=\"" + p + "\"\n"
+                          + "DIR=\"/sdcard/Android/data/$PKG/files\"\n"
+                          + "mkdir -p \"$DIR\"\n"
+                          + "echo " + b64 + " | base64 -d > \"$DIR/patches.cfg\"\n"
+                          + "chmod 644 \"$DIR/patches.cfg\"\n"
+                          + "ls -l \"$DIR/patches.cfg\"\n", null);
+              }
+
+              private void pullDump() {
+                  final String p = P();
+                  if (p.isEmpty()) return;
+                  su("SRC=\"/sdcard/Android/data/" + p + "/files/dump.txt\"\n"
+                          + "if [ -f \"$SRC\" ]; then cp \"$SRC\" /sdcard/Download/herox-dump.txt && echo \"dump -> /sdcard/Download/herox-dump.txt\"; "
+                          + "else echo \"no dump.txt — tap DUMP in the menu once\"; fi\n", null);
+              }
+
+              interface Cb { void done(String out); }
+
+              private void su(String script, final Cb cb) {
+                  new Thread(() -> {
+                      final StringBuilder out = new StringBuilder();
+                      try {
+                          ProcessBuilder pb = new ProcessBuilder("su");
+                          pb.redirectErrorStream(true);
+                          Process pr = pb.start();
+                          try (OutputStream os = pr.getOutputStream()) {
+                              os.write((script + "\nexit\n").getBytes(StandardCharsets.UTF_8));
+                              os.flush();
+                          }
+                          try (BufferedReader br = new BufferedReader(
+                                  new InputStreamReader(pr.getInputStream(), StandardCharsets.UTF_8))) {
+                              String l;
+                              while ((l = br.readLine()) != null) { out.append(l).append('\n'); final String fl = l; ui.post(() -> log(fl)); }
+                          }
+                          int code = pr.waitFor();
+                          ui.post(() -> log("-- exit " + code));
+                      } catch (Exception e) {
+                          ui.post(() -> log("ERR " + e));
+                      }
+                      if (cb != null) ui.post(() -> cb.done(out.toString()));
+                  }).start();
+              }
+
+              private void log(String s) {
+                  logBuf.append(s).append('\n');
+                  if (logBuf.length() > 12000) logBuf.delete(0, 4000);
+                  logView.setText(logBuf.toString());
+              }
+
+              private Button btn(String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextSize(13);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+              private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+              private LinearLayout.LayoutParams lp(float w) {
+                  return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w);
+              }
+              private LinearLayout.LayoutParams vp() {
+                  return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+              }
+          }
+          JAVA
+
+          # ---------- 4. package + sign the APK ----------
+          BT="$SDK/build-tools/34.0.0"
+          PLAT="$SDK/platforms/android-34/android.jar"
+          rm -rf "$O"; mkdir -p "$O/cls" "$O/dex" "$O/pack" "$O/gen"
+          sed 's|<manifest xmlns:android="\([^"]*\)"|<manifest xmlns:android="\1" package="gg.herox.injector"|' \
+            "$M/AndroidManifest.xml" > "$O/AndroidManifest.xml"
+          "$BT/aapt2" link -o "$O/base.apk" -I "$PLAT" --manifest "$O/AndroidManifest.xml" \
+            --min-sdk-version 29 --target-sdk-version 34 --java "$O/gen"
+          find "$M/java" "$O/gen" -name '*.java' > "$O/srcs.txt"
+          javac -source 17 -target 17 -classpath "$PLAT" -d "$O/cls" @"$O/srcs.txt" 2>/dev/null || \
+            javac -source 17 -target 17 -classpath "$PLAT" -d "$O/cls" @"$O/srcs.txt"
+          "$BT/d8" --lib "$PLAT" --min-api 29 --output "$O/dex" $(find "$O/cls" -name '*.class')
+          cd "$O/pack"
+          unzip -q ../base.apk
+          mkdir -p lib/arm64-v8a
+          cp "$M/jniLibs/arm64-v8a/libheroxmenu.so" lib/arm64-v8a/
+          cp ../dex/classes.dex .
+          zip -qr ../unsigned.apk .
+          cd "$ROOT"
+          "$BT/zipalign" -f -p 4 "$O/unsigned.apk" "$O/aligned.apk"
+          keytool -genkeypair -keystore "$O/debug.jks" -alias k \
+            -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 9999 \
+            -dname "CN=HeroX" >/dev/null 2>&1
+          "$BT/apksigner" sign --ks "$O/debug.jks" --ks-pass pass:android --key-pass pass:android \
+            --out "$ROOT/herox-injector.apk" "$O/aligned.apk"
+          "$BT/apksigner" verify --print-certs "$ROOT/herox-injector.apk"
+          unzip -l "$ROOT/herox-injector.apk" | grep libheroxmenu
+          echo "APK OK: $(stat -c%s "$ROOT/herox-injector.apk") bytes"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herox-injector-apk
+          path: herox-injector.apk
+
+      - name: Put on a direct download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view apk >/dev/null 2>&1 || gh release create apk --title "HeroX Injector APK" --notes "Auto-built from workflow"
+          gh release upload apk herox-injector.apk --clobber
+          echo "DOWNLOAD: ${{ github.server_url }}/${{ github.repository }}/releases/download/apk/herox-injector.apk"
+    
